@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live lyrics for Spotify</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light;--bg:#eef0f6;--veil:rgba(238,240,246,.8);--ink:#15162b;--dim:rgba(21,22,43,.35);--btn:rgba(21,22,43,.09)}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#14152a;--veil:rgba(16,17,34,.68);--ink:#fff;--dim:rgba(255,255,255,.32);--btn:rgba(255,255,255,.13)}}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{font-family:"Bricolage Grotesque",system-ui,sans-serif;background:var(--bg);color:var(--ink);display:flex;flex-direction:column;overflow:hidden}
+#art{position:fixed;inset:-80px;background:center/cover;filter:blur(60px) saturate(1.7);z-index:-2}
+#veil{position:fixed;inset:0;background:var(--veil);z-index:-1}
+header,footer{display:flex;align-items:center;gap:14px;padding:16px 6vw;flex-wrap:wrap}
+#cover{width:64px;height:64px;border-radius:6px;object-fit:cover}
+#meta{flex:1;min-width:0}
+#title{font-size:1.2rem;font-weight:800}
+button,input{font:inherit;border:0;border-radius:99px;padding:10px 18px;background:var(--btn);color:var(--ink)}
+button{cursor:pointer}
+button:focus-visible,input:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+main{flex:1;overflow-y:auto;padding:0 6vw;scrollbar-width:none}
+#lyrics{padding:30vh 0 50vh}
+#lyrics p{font-size:clamp(1.8rem,5vw,3.6rem);font-weight:800;line-height:1.15;padding:.3em 0;color:var(--dim);transition:color .3s}
+#lyrics p.on{color:var(--ink)}
+#lyrics.plain p{color:var(--ink);font-size:1.5rem}
+#setup{max-width:36rem;margin:auto;padding:24px;line-height:1.6;overflow:auto}
+#setup input{width:100%;margin:12px 0}
+code{background:var(--btn);padding:2px 6px;border-radius:4px;word-break:break-all}
+[hidden]{display:none!important}
+#bar{height:4px;background:var(--btn)}#fill{height:100%;width:0;background:var(--ink)}
+@media (prefers-reduced-motion:reduce){#lyrics p{transition:none}}
+@media (min-width:760px) and (orientation:landscape){
+body{display:grid;grid-template:minmax(0,1fr) auto auto/40% minmax(0,1fr)}
+#setup{grid-area:1/1/-1/-1}
+header{grid-area:1/1;flex-direction:column;justify-content:center;flex-wrap:nowrap;text-align:center}
+#cover{width:min(30vw,52vh);height:auto;aspect-ratio:1;border-radius:18px;box-shadow:0 24px 60px rgba(0,0,0,.4)}
+#meta{flex:none;width:100%}
+#title{font-size:1.6rem}
+footer{grid-area:2/1;justify-content:center}
+main{grid-area:1/2/3/3;mask-image:linear-gradient(transparent,#000 15%,#000 85%,transparent)}
+#lyrics p{font-size:clamp(1.8rem,3.6vw,3.4rem)}
+#bar{grid-area:3/1/4/-1}
+}
+</style>
+</head>
+<body>
+<div id="art"></div><div id="veil"></div>
+
+<section id="setup">
+  <h1>Connect your Spotify</h1>
+  <ol>
+    <li>Open <a href="https://developer.spotify.com/dashboard" target="_blank" style="color:inherit">developer.spotify.com/dashboard</a> and create an app. Tick “Web API”.</li>
+    <li>Add this exact Redirect URI: <code id="uri"></code></li>
+    <li>Paste the app’s Client ID below.</li>
+  </ol>
+  <input id="cid" placeholder="Client ID" autocomplete="off" aria-label="Client ID">
+  <button id="login">Connect Spotify</button>
+  <p id="err" role="alert"></p>
+</section>
+
+<header hidden>
+  <img id="cover" alt="">
+  <div id="meta"><div id="title">Nothing playing</div><div id="artist">Play a song in Spotify</div></div>
+  <button id="full">Full screen</button>
+  <button id="out">Disconnect</button>
+</header>
+<main hidden><div id="lyrics"></div></main>
+<footer hidden>
+  <button id="early">Lyrics earlier</button>
+  <button id="late">Lyrics later</button>
+  <span id="off">Offset 0.0 s</span>
+</footer>
+<div id="bar" hidden><div id="fill"></div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const redirect = location.origin + location.pathname.replace(/index\.html$/, '');
+const store = localStorage;
+let trackId = null, lines = [], active = -1, progress = 0, stamp = 0, playing = false, duration = 1;
+let offset = Number(store.getItem('offset') || 0);
+
+$('uri').textContent = /^https?:$/.test(location.protocol) ? redirect : 'http://127.0.0.1:8888/';
+$('cid').value = store.getItem('cid') || '';
+
+const b64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=/g,'');
+
+$('login').onclick = async () => {
+  const cid = $('cid').value.trim();
+  if (!cid) return $('err').textContent = 'Paste your Client ID first.';
+  if (!crypto.subtle || !/^https?:$/.test(location.protocol))
+    return $('err').textContent = 'This won’t work in a preview or an opened file. Download it and open it from http://127.0.0.1:8888/.';
+  const verifier = b64(crypto.getRandomValues(new Uint8Array(48)));
+  const state = b64(crypto.getRandomValues(new Uint8Array(12)));
+  store.setItem('cid', cid); store.setItem('verifier', verifier); store.setItem('state', state);
+  const challenge = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  location.href = 'https://accounts.spotify.com/authorize?' + new URLSearchParams({
+    client_id: cid, response_type: 'code', redirect_uri: redirect, state,
+    scope: 'user-read-currently-playing', code_challenge_method: 'S256', code_challenge: challenge });
+};
+
+async function token(params) {
+  const r = await fetch('https://accounts.spotify.com/api/token', {
+    method: 'POST', body: new URLSearchParams({ client_id: store.getItem('cid'), ...params }) });
+  if (!r.ok) {
+    if (r.status === 400) store.removeItem('refresh');
+    throw new Error('Spotify sign-in failed. Reload and connect again.');
+  }
+  const d = await r.json();
+  store.setItem('access', d.access_token);
+  store.setItem('expires', Date.now() + (d.expires_in - 60) * 1000);
+  if (d.refresh_token) store.setItem('refresh', d.refresh_token);
+}
+
+async function poll() {
+  let wait = 3000;
+  try {
+    if (Date.now() > Number(store.getItem('expires')))
+      await token({ grant_type: 'refresh_token', refresh_token: store.getItem('refresh') });
+    const sent = performance.now();
+    const r = await fetch('https://api.spotify.com/v1/me/player/currently-playing', {
+      headers: { Authorization: 'Bearer ' + store.getItem('access') } });
+    if (r.status === 429) wait = (Number(r.headers.get('Retry-After')) || 10) * 1000;
+    else if (r.status === 401) store.setItem('expires', 0);
+    else if (r.status === 403) $('artist').textContent = 'Spotify refused access. Check Premium and your app’s User Management list.';
+    else if (r.status === 204) playing = false;
+    else if (r.ok) {
+      const d = await r.json();
+      playing = d.is_playing && !!d.item;
+      if (d.item && d.item.type === 'track') {
+        const now = performance.now();
+        progress = d.progress_ms + (d.is_playing ? (now - sent) / 2 : 0);
+        stamp = now; duration = d.item.duration_ms;
+        if (d.item.id !== trackId) { trackId = d.item.id; show(d.item); }
+      }
+    }
+  } catch (e) { $('artist').textContent = e.message; }
+  if (store.getItem('refresh')) setTimeout(poll, wait);
+}
+
+function message(text) {
+  lines = []; $('lyrics').className = 'plain';
+  const p = document.createElement('p'); p.textContent = text;
+  $('lyrics').replaceChildren(p);
+}
+
+async function show(t) {
+  const img = t.album.images[0]?.url || '';
+  $('title').textContent = t.name;
+  $('artist').textContent = t.artists.map(a => a.name).join(', ');
+  $('cover').src = img; $('art').style.backgroundImage = `url("${img}")`;
+  message('Finding lyrics…');
+  const q = { track_name: t.name, artist_name: t.artists[0].name };
+  try {
+    let r = await fetch('https://lrclib.net/api/get?' + new URLSearchParams({
+      ...q, album_name: t.album.name, duration: Math.round(t.duration_ms / 1000) }));
+    let d = r.ok ? await r.json() : null;
+    if (!d?.syncedLyrics) {
+      r = await fetch('https://lrclib.net/api/search?' + new URLSearchParams(q));
+      const close = (r.ok ? await r.json() : []).filter(x => Math.abs(x.duration - t.duration_ms / 1000) < 4);
+      d = close.find(x => x.syncedLyrics) || d || close[0];
+    }
+    if (t.id !== trackId) return;
+    if (d?.syncedLyrics) render(parse(d.syncedLyrics), '');
+    else if (d?.plainLyrics) render(d.plainLyrics.split('\n').map(text => ({ text })), 'plain');
+    else message(d?.instrumental ? 'Instrumental' : 'No lyrics found for this song.');
+  } catch { if (t.id === trackId) message('Couldn’t reach the lyrics service. Skip back to this song to retry.'); }
+}
+
+const parse = lrc => lrc.split('\n').flatMap(row => {
+  const m = row.match(/^\[(\d+):(\d+(?:\.\d+)?)\](.*)/);
+  return m ? [{ time: (m[1] * 60 + Number(m[2])) * 1000, text: m[3].trim() || '♪' }] : [];
+});
+
+function render(list, cls) {
+  lines = cls ? [] : list; active = -1;
+  $('lyrics').className = cls;
+  $('lyrics').replaceChildren(...list.map(l => {
+    const p = document.createElement('p'); p.textContent = l.text; return p;
+  }));
+  document.querySelector('main').scrollTop = 0;
+}
+
+function tick() {
+  const pos = Math.min(progress + (playing ? performance.now() - stamp : 0), duration);
+  $('fill').style.width = pos / duration * 100 + '%';
+  let i = -1;
+  while (i + 1 < lines.length && lines[i + 1].time <= pos + offset) i++;
+  if (lines.length && i !== active) {
+    const p = $('lyrics').children;
+    p[active]?.classList.remove('on');
+    p[i]?.classList.add('on');
+    p[i]?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    active = i;
+  }
+  requestAnimationFrame(tick);
+}
+
+function nudge(ms) {
+  offset += ms; store.setItem('offset', offset);
+  $('off').textContent = `Offset ${(offset / 1000).toFixed(1)} s`;
+}
+nudge(0);
+$('early').onclick = () => nudge(250);
+$('late').onclick = () => nudge(-250);
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.();
+$('out').onclick = () => { ['access','refresh','expires'].forEach(k => store.removeItem(k)); location.href = redirect; };
+
+(async () => {
+  const q = new URLSearchParams(location.search);
+  try {
+    if (q.has('code') && q.get('state') === store.getItem('state')) {
+      await token({ grant_type: 'authorization_code', code: q.get('code'),
+        redirect_uri: redirect, code_verifier: store.getItem('verifier') });
+    } else if (q.has('error')) $('err').textContent = 'Spotify access was not granted.';
+    if (location.search) history.replaceState(null, '', redirect);
+  } catch (e) { $('err').textContent = e.message; }
+  if (!store.getItem('refresh')) return;
+  $('setup').hidden = true;
+  document.querySelectorAll('header,main,footer,#bar').forEach(el => el.hidden = false);
+  poll(); tick();
+})();
+</script>
+</body>
+</html>
